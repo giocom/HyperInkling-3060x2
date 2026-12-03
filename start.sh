@@ -26,8 +26,9 @@ if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
 	done < "$ENV_FILE"
 fi
 
-MODEL=${MODEL:-$REPO/models/Inkling-2-Mini-W4A16-g128-gptq}
-SERVED_NAME=${SERVED_NAME:-inkling-2-mini}
+MODEL=${MODEL:-${MODEL_PATH:-$REPO/models/Inkling-2-Mini-W4A16-g128-gptq}}
+SERVED_NAME=${SERVED_NAME:-${MODEL_NAME:-inkling-2-mini}}
+TP_SIZE=${TP_SIZE:-1}
 # Extra names the same model answers to: "local" is the backend-neutral id Hermes uses.
 SERVED_ALIASES=${SERVED_ALIASES:-local}
 # Local only by default. HOST=0.0.0.0 serves the network: set VLLM_API_KEY too, or put
@@ -113,11 +114,18 @@ CPUS=${CPUS:-0-$(( $(nproc) > 1 ? $(nproc) - 2 : 0 ))}   # leave one hardware th
 # HyperInkling load-time conversions (vllm/models/inkling2/nvidia, branch hyperinkling/sm86).
 export HYPERINKLING_ATTN_W8=${HYPERINKLING_ATTN_W8:-1}
 export HYPERINKLING_HEAD_W8=${HYPERINKLING_HEAD_W8:-1}
-export HYPERINKLING_EMBED_W8=${HYPERINKLING_EMBED_W8:-1}
-export HYPERINKLING_EMBED_UVA=${HYPERINKLING_EMBED_UVA:-1}
+if [ "$TP_SIZE" -gt 1 ]; then
+	# VocabParallelEmbedding is sharded across TP ranks; HyperInkling's INT8/UVA
+	# embed hook assumes an unsharded table (TP=1).
+	export HYPERINKLING_EMBED_W8=${HYPERINKLING_EMBED_W8:-0}
+	export HYPERINKLING_EMBED_UVA=${HYPERINKLING_EMBED_UVA:-0}
+else
+	export HYPERINKLING_EMBED_W8=${HYPERINKLING_EMBED_W8:-1}
+	export HYPERINKLING_EMBED_UVA=${HYPERINKLING_EMBED_UVA:-1}
+fi
 # Vision tower weights in host RAM, copied in layer by layer per image: ~34k tokens of
 # context, +27 ms per A4 page.
-export HYPERINKLING_VISION_HOST=${HYPERINKLING_VISION_HOST:-0}
+export HYPERINKLING_VISION_HOST=${HYPERINKLING_VISION_HOST:-${VISION_OFFLOAD:-0}}
 export HYPERINKLING_IMAGE_MAX_CELLS=$(( ((IMAGE_MAX_W + 39) / 40) * ((IMAGE_MAX_H + 39) / 40) ))
 # DSpark drafter: layers in INT4 g128 (round to nearest), and its Markov head's
 # folded LM-head projection in INT4; the drafts come from the shared INT8 head.
@@ -156,6 +164,7 @@ if [ "$KV_OFFLOAD_GB" = auto ]; then
 fi
 
 args=(--sse-keep-alive-interval "$SSE_KEEPALIVE")
+[ "$TP_SIZE" -gt 1 ] && args+=(--tensor-parallel-size "$TP_SIZE")
 if [ "$KV_OFFLOAD_GB" != 0 ]; then
 	need=$((KV_OFFLOAD_GB * 1073741824))
 	avail=$(df -B1 --output=avail /dev/shm | tail -n1 | tr -d ' ')
@@ -202,7 +211,7 @@ if [ -n "${PROFILE:-}" ]; then
 fi
 
 echo "=================================================="
-echo "HyperInkling: $(basename "$MODEL") as '$SERVED_NAME' on $HOST:$PORT"
+echo "HyperInkling: $(basename "$MODEL") as '$SERVED_NAME' on $HOST:$PORT (TP=$TP_SIZE)"
 echo "Context $([ "$MAX_LEN" = auto ] && echo "auto (what the GPU holds)" || echo "$MAX_LEN")/request, $MAX_SEQS concurrent, prefill chunk $NBT, async scheduling $ASYNC, $([ -n "$HYPERINKLING_KV_KEEP_FREE_GIB" ] && echo "$HYPERINKLING_KV_KEEP_FREE_GIB GiB" || echo "vLLM's margin") kept free"
 echo "KV $KV_DTYPE, prefix cache on, CPU tier ${KV_OFFLOAD_GB} GiB"
 if [ -n "$HYPERINKLING_SPEC_ADAPTIVE" ]; then verify="adaptive over $HYPERINKLING_SPEC_ADAPTIVE"
@@ -238,7 +247,7 @@ exec taskset -c "$CPUS" "${wrap[@]}" vllm serve "$MODEL" \
 	--kv-cache-dtype "$KV_DTYPE" --enable-prefix-caching \
 	--reasoning-parser inkling --enable-auto-tool-choice --tool-call-parser inkling \
 	--structured-outputs-config "{\"backend\":\"xgrammar\",\"disable_any_whitespace\":$([ "$JSON_COMPACT" = 1 ] && echo true || echo false)}" \
-	--limit-mm-per-prompt "{\"image\":{\"count\":$IMAGES,\"width\":$IMAGE_MAX_W,\"height\":$IMAGE_MAX_H}}" \
+	--limit-mm-per-prompt.image "{\"count\":$IMAGES,\"width\":$IMAGE_MAX_W,\"height\":$IMAGE_MAX_H}" \
 	--mm-processor-cache-type shm --mm-processor-cache-gb "$MM_CACHE_GB" \
 	--encoder-cache-size "$ENCODER_CACHE" \
 	--compilation-config "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"decode_cudagraph_capture_request_sizes\":[$GRAPH_SIZES]}" \

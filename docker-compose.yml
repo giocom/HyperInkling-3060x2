@@ -15,7 +15,7 @@ x-gpu: &gpu
       reservations:
         devices:
           - driver: nvidia
-            count: 1
+            count: ${GPU_COUNT:-2}
             capabilities: [gpu]
 
 services:
@@ -34,7 +34,7 @@ services:
         if [ "${SPEC:-dflash2}" = dflash2 ] && [ ! -f "$$draft/model.safetensors" ]; then
           hf download incoai/Inkling-2-Mini-DFlash2 --local-dir "$$draft" || exit 1
         fi
-        dir=/app/models/${CHECKPOINT:-Inkling-2-Mini-W4A16-g128-gptq}
+        dir=${MODEL_PATH:-/app/models/${CHECKPOINT:-Inkling-2-Mini-W4A16-g128-gptq}}
         python3 - "$$dir" <<'EOF' ||
         import json, pathlib, sys
         d = pathlib.Path(sys.argv[1])
@@ -59,7 +59,8 @@ services:
       - path: .env
         required: false
     environment:
-      MODEL: /app/models/${CHECKPOINT:-Inkling-2-Mini-W4A16-g128-gptq}
+      MODEL: ${MODEL_PATH:-/app/models/${CHECKPOINT:-Inkling-2-Mini-W4A16-g128-gptq}}
+      SERVED_NAME: ${MODEL_NAME:-${SERVED_NAME:-inkling-2-mini}}
       DFLASH2_MODEL: /app/models/Inkling-2-Mini-DFlash2
       HOST: 0.0.0.0
       PORT: "8000"
@@ -67,6 +68,7 @@ services:
       # who reaches the page.
       DASHBOARD_HOST: 0.0.0.0
       DASHBOARD_PORT: "8082"
+      TZ: Asia/Seoul
     ports:
       - "${BIND:-127.0.0.1}:${PORT:-8080}:8000"
       - "${DASH_BIND:-${BIND:-127.0.0.1}}:${DASHBOARD_PORT:-8082}:8082"
@@ -75,6 +77,8 @@ services:
     shm_size: "${SHM_GB:-48}gb"
     ipc: private
     volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./start.sh:/app/start.sh:ro
       - ./models:/app/models
       - jit-cache:/cache
     # Retries a crash; does not start at boot and does not retry a broken setup forever.
